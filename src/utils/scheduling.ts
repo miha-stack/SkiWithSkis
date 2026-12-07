@@ -27,9 +27,13 @@ export function formatDateISO(date: Date): string {
   return `${y}-${m}-${d}`;
 }
 
-export function addDays(isoDate: string, days: number): string {
+export function parseISODate(isoDate: string): Date {
   const [y, m, d] = isoDate.split('-').map(Number);
-  const dt = new Date(y, m - 1, d);
+  return new Date(y, (m || 1) - 1, d || 1);
+}
+
+export function addDays(isoDate: string, days: number): string {
+  const dt = parseISODate(isoDate);
   dt.setDate(dt.getDate() + days);
   return formatDateISO(dt);
 }

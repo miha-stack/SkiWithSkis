@@ -1,6 +1,9 @@
 import React, { useMemo, useState } from 'react';
 import {
   CalendarClock,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
   Edit3,
   MapPin,
   Plus,
@@ -19,12 +22,18 @@ import {
 } from '../types/skiSchool';
 import { useSkiSchool } from '../context/SkiSchoolContext';
 import {
+  addDays,
   formatDateISO,
+  formatReadableDate,
   getDateStrip,
+  getLessonDurationHours,
   getMergedOpenWindows,
   minutesToTime,
 } from '../utils/scheduling';
 import { AvailabilityModal } from './AvailabilityModal';
+import { BookingModal } from './BookingModal';
+import { FamilySaleModal } from './FamilySaleModal';
+import { DrillDownTarget, ManagerDrillDownDrawer } from './ManagerDrillDownDrawer';
 
 type DirectoryTab = 'clients' | 'instructors' | 'locations' | 'availability';
 
@@ -48,43 +57,75 @@ export const DirectoryCrudView: React.FC = () => {
     deleteInstructor,
     upsertLocation,
     deleteLocation,
+    replaceInstructorRangeAvailability,
     showToast,
   } = useSkiSchool();
 
   const [activeTab, setActiveTab] = useState<DirectoryTab>('clients');
   const [search, setSearch] = useState('');
+  const [clientLevelFilter, setClientLevelFilter] = useState<'all' | SkillLevelNumber>('all');
+  const [clientAgeFilter, setClientAgeFilter] = useState<'all' | AgeGroup>('all');
 
-  // CRUD Modal States
+  // CRUD & Action Modal States
   const [editingClient, setEditingClient] = useState<Client | null>(null);
   const [clientModalOpen, setClientModalOpen] = useState(false);
 
   const [editingInstructor, setEditingInstructor] = useState<Instructor | null>(null);
   const [instructorModalOpen, setInstructorModalOpen] = useState(false);
+  const [autoOpen14Days, setAutoOpen14Days] = useState(true);
 
   const [editingLocation, setEditingLocation] = useState<MeetingLocation | null>(null);
   const [locationModalOpen, setLocationModalOpen] = useState(false);
 
-  const [availTarget, setAvailTarget] = useState<{ instructor: Instructor; date: string } | null>(null);
+  const [availTarget, setAvailTarget] = useState<{
+    instructor: Instructor | null;
+    date: string;
+    bulk?: boolean;
+  } | null>(null);
+  const [drillTarget, setDrillTarget] = useState<DrillDownTarget | null>(null);
+  const [bookingModalOpen, setBookingModalOpen] = useState(false);
+  const [bookingPrefill, setBookingPrefill] = useState<{
+    instructorId?: string;
+    clientId?: string;
+    locationId?: string;
+    date?: string;
+  }>({});
+  const [familyModalOpen, setFamilyModalOpen] = useState(false);
 
   const todayIso = useMemo(() => formatDateISO(new Date()), []);
-  const weekDays = useMemo(() => getDateStrip(todayIso, 7), [todayIso]);
+  const [rosterStartDate, setRosterStartDate] = useState<string>(todayIso);
+  const weekDays = useMemo(() => getDateStrip(rosterStartDate, 7), [rosterStartDate]);
 
   const filteredClients = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return state.clients;
-    return state.clients.filter(
-      (c) =>
+    return state.clients.filter((c) => {
+      if (clientLevelFilter !== 'all' && c.SkillLevel !== clientLevelFilter) return false;
+      if (clientAgeFilter !== 'all' && c.AgeGroup !== clientAgeFilter) return false;
+      if (!q) return true;
+      return (
         c.Name.toLowerCase().includes(q) ||
+        c.Phone.toLowerCase().includes(q) ||
         c.Email.toLowerCase().includes(q) ||
         c.GeneralNotes.toLowerCase().includes(q) ||
         c.EquipmentNotes.toLowerCase().includes(q)
-    );
-  }, [search, state.clients]);
+      );
+    });
+  }, [clientAgeFilter, clientLevelFilter, search, state.clients]);
 
   const teachingInstructors = useMemo(
     () => state.instructors.filter((i) => i.Role !== 'Manager'),
     [state.instructors]
   );
+
+  const openQuickBooking = (prefill: {
+    instructorId?: string;
+    clientId?: string;
+    locationId?: string;
+    date?: string;
+  }) => {
+    setBookingPrefill({ date: todayIso, ...prefill });
+    setBookingModalOpen(true);
+  };
 
   // --- Client Form State ---
   const [cForm, setCForm] = useState<Client>({
@@ -141,12 +182,14 @@ export const DirectoryCrudView: React.FC = () => {
     Languages: 'English, French',
     Certifications: '',
     ColorCode: '#0284C7',
+    HourlyRateEUR: 55,
   });
 
   const openInstructorModal = (inst?: Instructor) => {
     if (inst) {
       setEditingInstructor(inst);
-      setIForm({ ...inst });
+      setIForm({ ...inst, HourlyRateEUR: inst.HourlyRateEUR ?? 55 });
+      setAutoOpen14Days(false);
     } else {
       setEditingInstructor(null);
       setIForm({
@@ -155,10 +198,12 @@ export const DirectoryCrudView: React.FC = () => {
         Phone: '',
         Email: '',
         Role: 'Instructor',
-        Languages: 'English, French',
+        Languages: 'English, Slovenian, German',
         Certifications: '',
         ColorCode: COLOR_SWATCHES[state.instructors.length % COLOR_SWATCHES.length],
+        HourlyRateEUR: 55,
       });
+      setAutoOpen14Days(true);
     }
     setInstructorModalOpen(true);
   };
@@ -166,8 +211,21 @@ export const DirectoryCrudView: React.FC = () => {
   const saveInstructorForm = (e: React.FormEvent) => {
     e.preventDefault();
     if (!iForm.Name.trim()) return;
-    upsertInstructor(iForm);
-    showToast(editingInstructor ? `Updated ${iForm.Name}.` : `Added instructor ${iForm.Name}.`, 'success');
+    const finalId = iForm.InstructorID || `INST-${Date.now().toString(36).toUpperCase()}`;
+    upsertInstructor({ ...iForm, InstructorID: finalId });
+
+    if (!editingInstructor && autoOpen14Days && iForm.Role !== 'Manager') {
+      const next14 = Array.from({ length: 14 }, (_, idx) => addDays(todayIso, idx));
+      replaceInstructorRangeAvailability(finalId, next14, [
+        { StartTime: '09:00', EndTime: '16:30' },
+      ]);
+      showToast(
+        `Added ${iForm.Name} and opened 09:00–16:30 working hours for the next 14 days.`,
+        'success'
+      );
+    } else {
+      showToast(editingInstructor ? `Updated ${iForm.Name}.` : `Added instructor ${iForm.Name}.`, 'success');
+    }
     setInstructorModalOpen(false);
   };
 
@@ -224,9 +282,9 @@ export const DirectoryCrudView: React.FC = () => {
           {(
             [
               { id: 'clients', label: `Clients (${state.clients.length})` },
-              { id: 'instructors', label: `Instructors (${state.instructors.length})` },
+              { id: 'instructors', label: `Team (${state.instructors.length})` },
               { id: 'locations', label: `Locations (${state.locations.length})` },
-              { id: 'availability', label: 'Weekly Hours' },
+              { id: 'availability', label: 'Working Hours (Advance)' },
             ] as const
           ).map((tab) => (
             <button
@@ -248,25 +306,66 @@ export const DirectoryCrudView: React.FC = () => {
       {/* CLIENTS TAB */}
       {activeTab === 'clients' && (
         <section className="space-y-4">
-          <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
-            <div className="relative flex-1 max-w-md">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="search"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search clients, gear notes, or progression..."
-                className="w-full min-h-[44px] pl-10 pr-4 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-600 focus:outline-none"
-              />
+          <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2 flex-1">
+              <div className="relative flex-1 min-w-[210px] max-w-sm">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="search"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search client, phone, gear or notes..."
+                  className="w-full min-h-[44px] pl-10 pr-4 rounded-xl border border-slate-300 bg-white text-sm text-slate-900 placeholder:text-slate-400 focus:border-sky-600 focus:outline-none"
+                />
+              </div>
+              <select
+                aria-label="Filter clients by skill level"
+                value={clientLevelFilter}
+                onChange={(e) =>
+                  setClientLevelFilter(
+                    e.target.value === 'all' ? 'all' : (Number(e.target.value) as SkillLevelNumber)
+                  )
+                }
+                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
+              >
+                <option value="all">All Skill Levels</option>
+                {([1, 2, 3, 4, 5] as SkillLevelNumber[]).map((lvl) => (
+                  <option key={lvl} value={lvl}>
+                    {SKILL_LEVELS[lvl].shortLabel}
+                  </option>
+                ))}
+              </select>
+              <select
+                aria-label="Filter clients by age group"
+                value={clientAgeFilter}
+                onChange={(e) => setClientAgeFilter(e.target.value as 'all' | AgeGroup)}
+                className="min-h-[44px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-800"
+              >
+                <option value="all">All Ages</option>
+                <option value="Child">Child</option>
+                <option value="Teen">Teen</option>
+                <option value="Adult">Adult</option>
+              </select>
             </div>
-            <button
-              type="button"
-              onClick={() => openClientModal()}
-              className="min-h-[44px] px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-slate-950 text-white text-sm font-bold hover:bg-slate-800 whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Client</span>
-            </button>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFamilyModalOpen(true)}
+                className="min-h-[44px] px-3.5 inline-flex items-center justify-center gap-1.5 rounded-xl border border-sky-300 bg-sky-50 text-sky-950 text-xs font-extrabold hover:bg-sky-100 whitespace-nowrap"
+              >
+                <Users className="w-4 h-4 text-sky-700" />
+                <span>Family / Sell Hours</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openClientModal()}
+                className="min-h-[44px] px-4 inline-flex items-center justify-center gap-2 rounded-xl bg-slate-950 text-white text-sm font-bold hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add Client</span>
+              </button>
+            </div>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white divide-y divide-slate-200">
@@ -275,129 +374,220 @@ export const DirectoryCrudView: React.FC = () => {
                 No matching clients found.
               </div>
             ) : (
-              filteredClients.map((client) => (
-                <div
-                  key={client.ClientID}
-                  className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70 transition"
-                >
-                  <div className="min-w-0 space-y-1">
-                    <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-                      <h3 className="text-base font-extrabold text-slate-950">{client.Name}</h3>
-                      <span className="text-xs font-semibold text-sky-800">
-                        {SKILL_LEVELS[client.SkillLevel]?.shortLabel}
-                      </span>
-                      <span className="text-xs text-slate-500">· {client.AgeGroup}</span>
-                    </div>
-                    <div className="text-xs font-mono tabular-nums text-slate-600">
-                      {client.Phone} · {client.Email}
-                    </div>
-                    {client.EquipmentNotes && (
-                      <p className="text-xs text-slate-600">
-                        <strong className="text-slate-800">Gear:</strong> {client.EquipmentNotes}
-                      </p>
-                    )}
-                  </div>
+              filteredClients.map((client) => {
+                const clientLessons = state.lessons.filter(
+                  (l) => l.ClientID === client.ClientID && l.Status !== 'Cancelled'
+                );
+                const totalHours = clientLessons.reduce(
+                  (s, l) => s + getLessonDurationHours(l.StartTime, l.EndTime),
+                  0
+                );
+                const upcomingCount = clientLessons.filter((l) => l.Date >= todayIso).length;
 
-                  <div className="flex items-center gap-2 shrink-0">
+                return (
+                  <div
+                    key={client.ClientID}
+                    className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-slate-50/70 transition"
+                  >
                     <button
                       type="button"
-                      onClick={() => openClientModal(client)}
-                      className="min-h-[40px] px-3.5 inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800 hover:bg-slate-100"
+                      onClick={() => setDrillTarget({ type: 'client', id: client.ClientID })}
+                      className="min-w-0 space-y-1 text-left flex-1 group"
                     >
-                      <Edit3 className="w-3.5 h-3.5" />
-                      <span>Edit</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        deleteClient(client.ClientID);
-                        showToast(`Removed ${client.Name}.`, 'neutral');
-                      }}
-                      aria-label={`Delete ${client.Name}`}
-                      className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50"
-                    >
-                      <Trash2 className="w-4 h-4" />
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
-        </section>
-      )}
-
-      {/* INSTRUCTORS TAB */}
-      {activeTab === 'instructors' && (
-        <section className="space-y-4">
-          <div className="flex items-center justify-between gap-3">
-            <p className="text-sm text-slate-600">
-              Manage active instructors, spoken languages, and alpine certifications.
-            </p>
-            <button
-              type="button"
-              onClick={() => openInstructorModal()}
-              className="min-h-[44px] px-4 inline-flex items-center gap-2 rounded-xl bg-slate-950 text-white text-sm font-bold hover:bg-slate-800 whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              <span>Add Instructor</span>
-            </button>
-          </div>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-            {state.instructors.map((inst) => (
-              <div
-                key={inst.InstructorID}
-                className="rounded-2xl border border-slate-200 bg-white p-5 flex flex-col justify-between gap-4"
-              >
-                <div>
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="flex items-center gap-2.5">
-                      <span
-                        className="w-4 h-4 rounded-sm shrink-0"
-                        style={{ backgroundColor: inst.ColorCode }}
-                      />
-                      <div>
-                        <h3 className="text-base font-extrabold text-slate-950">{inst.Name}</h3>
-                        <p className="text-xs font-semibold text-slate-500">{inst.Role}</p>
+                      <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+                        <h3 className="text-base font-extrabold text-slate-950 group-hover:text-sky-700 group-hover:underline">
+                          {client.Name}
+                        </h3>
+                        <span className="text-xs font-semibold text-sky-800">
+                          {SKILL_LEVELS[client.SkillLevel]?.shortLabel}
+                        </span>
+                        <span className="text-xs text-slate-500">· {client.AgeGroup}</span>
+                        <span className="text-xs font-mono tabular-nums font-bold text-slate-700">
+                          · {totalHours.toFixed(1)}h ({upcomingCount} upcoming)
+                        </span>
                       </div>
-                    </div>
-                    <div className="flex items-center gap-1.5">
+                      <div className="text-xs font-mono tabular-nums text-slate-600">
+                        {client.Phone} {client.Email ? `· ${client.Email}` : ''}
+                      </div>
+                      {client.EquipmentNotes && (
+                        <p className="text-xs text-slate-600">
+                          <strong className="text-slate-800">Gear:</strong> {client.EquipmentNotes}
+                        </p>
+                      )}
+                    </button>
+
+                    <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => openInstructorModal(inst)}
-                        className="min-h-[38px] px-3 rounded-lg border border-slate-300 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                        onClick={() => openQuickBooking({ clientId: client.ClientID })}
+                        className="min-h-[40px] px-3 inline-flex items-center gap-1 rounded-xl bg-slate-950 text-white text-xs font-bold hover:bg-slate-800"
                       >
-                        Edit
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>Book</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => openClientModal(client)}
+                        className="min-h-[40px] px-3 inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white text-xs font-bold text-slate-800 hover:bg-slate-100"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        <span>Edit</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => {
-                          deleteInstructor(inst.InstructorID);
-                          showToast(`Removed ${inst.Name}.`, 'neutral');
+                          deleteClient(client.ClientID);
+                          showToast(`Removed ${client.Name}.`, 'neutral');
                         }}
-                        aria-label={`Delete ${inst.Name}`}
-                        className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50"
+                        aria-label={`Delete ${client.Name}`}
+                        className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-xl border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50"
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
                     </div>
                   </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+      )}
 
-                  <div className="mt-3 space-y-1 text-xs text-slate-600">
-                    <div>
-                      <strong className="text-slate-800">Languages:</strong> {inst.Languages}
+      {/* INSTRUCTORS / TEAM TAB */}
+      {activeTab === 'instructors' && (
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-sm text-slate-600">
+              Click any team member to drill down into their schedule, hourly rate, and advance working hours.
+            </p>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() =>
+                  setAvailTarget({
+                    instructor: teachingInstructors[0] || null,
+                    date: todayIso,
+                    bulk: true,
+                  })
+                }
+                className="min-h-[44px] px-3.5 inline-flex items-center gap-1.5 rounded-xl border border-emerald-300 bg-emerald-50 text-emerald-950 text-xs font-extrabold hover:bg-emerald-100 whitespace-nowrap"
+              >
+                <CalendarClock className="w-4 h-4 text-emerald-700" />
+                <span>Set Open Hours (Advance)</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => openInstructorModal()}
+                className="min-h-[44px] px-4 inline-flex items-center gap-2 rounded-xl bg-slate-950 text-white text-sm font-bold hover:bg-slate-800 whitespace-nowrap"
+              >
+                <Plus className="w-4 h-4" />
+                <span>Add Instructor</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {state.instructors.map((inst) => {
+              const next7Dates = getDateStrip(todayIso, 7).map((d) => d.iso);
+              const open7dHours = next7Dates.reduce((sum, d) => {
+                const wins = getMergedOpenWindows(state.availability, inst.InstructorID, d);
+                return sum + wins.reduce((ws, w) => ws + (w.end - w.start) / 60, 0);
+              }, 0);
+              const booked7dHours = state.lessons
+                .filter(
+                  (l) =>
+                    l.InstructorID === inst.InstructorID &&
+                    next7Dates.includes(l.Date) &&
+                    l.Status !== 'Cancelled'
+                )
+                .reduce((s, l) => s + getLessonDurationHours(l.StartTime, l.EndTime), 0);
+
+              return (
+                <div
+                  key={inst.InstructorID}
+                  className="rounded-2xl border border-slate-200 bg-white p-5 flex flex-col justify-between gap-4 hover:border-slate-300 transition"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3">
+                      <button
+                        type="button"
+                        onClick={() => setDrillTarget({ type: 'instructor', id: inst.InstructorID })}
+                        className="flex items-center gap-2.5 text-left group min-w-0"
+                      >
+                        <span
+                          className="w-4 h-4 rounded-sm shrink-0"
+                          style={{ backgroundColor: inst.ColorCode }}
+                        />
+                        <div className="min-w-0">
+                          <h3 className="text-base font-extrabold text-slate-950 group-hover:text-sky-700 group-hover:underline truncate">
+                            {inst.Name}
+                          </h3>
+                          <p className="text-xs font-semibold text-slate-500">
+                            {inst.Role} ·{' '}
+                            <span className="font-mono tabular-nums text-slate-800">
+                              €{inst.HourlyRateEUR ?? 55}/h
+                            </span>
+                          </p>
+                        </div>
+                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => openInstructorModal(inst)}
+                          className="min-h-[38px] px-3 rounded-lg border border-slate-300 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                        >
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            deleteInstructor(inst.InstructorID);
+                            showToast(`Removed ${inst.Name}.`, 'neutral');
+                          }}
+                          aria-label={`Delete ${inst.Name}`}
+                          className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      </div>
                     </div>
-                    <div>
-                      <strong className="text-slate-800">Certifications:</strong>{' '}
-                      {inst.Certifications || '—'}
-                    </div>
-                    <div className="font-mono tabular-nums pt-1">
-                      {inst.Phone} · {inst.Email}
+
+                    <div className="mt-3 space-y-1 text-xs text-slate-600">
+                      <div>
+                        <strong className="text-slate-800">Languages:</strong> {inst.Languages}
+                      </div>
+                      <div>
+                        <strong className="text-slate-800">Certifications:</strong>{' '}
+                        {inst.Certifications || '—'}
+                      </div>
+                      <div className="font-mono tabular-nums pt-1">
+                        {inst.Phone} {inst.Email ? `· ${inst.Email}` : ''}
+                      </div>
                     </div>
                   </div>
+
+                  {inst.Role !== 'Manager' && (
+                    <div className="pt-3 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-mono tabular-nums text-slate-600">
+                        Next 7d:{' '}
+                        <strong className="text-emerald-700">{open7dHours.toFixed(1)}h open</strong> ·{' '}
+                        <strong className="text-slate-900">{booked7dHours.toFixed(1)}h booked</strong>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAvailTarget({ instructor: inst, date: todayIso, bulk: true })
+                        }
+                        className="min-h-[36px] px-3 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-950 text-xs font-bold inline-flex items-center gap-1.5"
+                      >
+                        <Clock className="w-3.5 h-3.5" />
+                        <span>Open Hours</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
@@ -407,7 +597,7 @@ export const DirectoryCrudView: React.FC = () => {
         <section className="space-y-4">
           <div className="flex items-center justify-between gap-3">
             <p className="text-sm text-slate-600">
-              Each meeting point color automatically styles instructor cards and dispatch blocks.
+              Each meeting point color automatically styles instructor cards and dispatch blocks. Click any location to drill down.
             </p>
             <button
               type="button"
@@ -420,79 +610,164 @@ export const DirectoryCrudView: React.FC = () => {
           </div>
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {state.locations.map((loc) => (
-              <div
-                key={loc.LocationID}
-                className="rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col justify-between"
-              >
-                <div>
-                  <div
-                    style={{ backgroundColor: loc.PinColor }}
-                    className="h-3 w-full"
-                    aria-hidden="true"
-                  />
-                  <div className="p-5">
-                    <div className="flex items-start justify-between gap-2">
-                      <div>
-                        <h3 className="text-base font-extrabold text-slate-950">{loc.Name}</h3>
-                        <p className="text-xs font-semibold text-slate-500 flex items-center gap-1 mt-0.5">
-                          <MapPin className="w-3.5 h-3.5" />
-                          <span>{loc.ResortArea}</span>
-                        </p>
+            {state.locations.map((loc) => {
+              const upcomingCount = state.lessons.filter(
+                (l) =>
+                  l.LocationID === loc.LocationID &&
+                  l.Status !== 'Cancelled' &&
+                  l.Date >= todayIso
+              ).length;
+              return (
+                <div
+                  key={loc.LocationID}
+                  className="rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col justify-between"
+                >
+                  <div>
+                    <div
+                      style={{ backgroundColor: loc.PinColor }}
+                      className="h-3 w-full"
+                      aria-hidden="true"
+                    />
+                    <div className="p-5">
+                      <div className="flex items-start justify-between gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setDrillTarget({ type: 'location', id: loc.LocationID })}
+                          className="text-left group min-w-0"
+                        >
+                          <h3 className="text-base font-extrabold text-slate-950 group-hover:text-sky-700 group-hover:underline">
+                            {loc.Name}
+                          </h3>
+                          <p className="text-xs font-semibold text-slate-500 flex items-center gap-1 mt-0.5">
+                            <MapPin className="w-3.5 h-3.5" />
+                            <span>{loc.ResortArea}</span>
+                            <span>·</span>
+                            <span className="font-mono tabular-nums text-slate-700">
+                              {upcomingCount} upcoming
+                            </span>
+                          </p>
+                        </button>
+                        <span className="font-mono text-[11px] text-slate-500">{loc.PinColor}</span>
                       </div>
-                      <span className="font-mono text-[11px] text-slate-500">{loc.PinColor}</span>
-                    </div>
 
-                    <p className="mt-3 text-xs text-slate-700 leading-relaxed">{loc.Description}</p>
-                    {loc.GPS_Coordinates && (
-                      <p className="mt-2 text-[11px] font-mono tabular-nums text-slate-500">
-                        GPS: {loc.GPS_Coordinates}
-                      </p>
-                    )}
+                      <p className="mt-3 text-xs text-slate-700 leading-relaxed">{loc.Description}</p>
+                      {loc.GPS_Coordinates && (
+                        <p className="mt-2 text-[11px] font-mono tabular-nums text-slate-500">
+                          GPS: {loc.GPS_Coordinates}
+                        </p>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => openQuickBooking({ locationId: loc.LocationID })}
+                      className="min-h-[36px] px-3 rounded-lg bg-slate-950 text-white text-xs font-bold hover:bg-slate-800"
+                    >
+                      Book Here
+                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => openLocationModal(loc)}
+                        className="min-h-[36px] px-3 rounded-lg border border-slate-300 text-xs font-bold text-slate-800 hover:bg-slate-100"
+                      >
+                        Edit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          deleteLocation(loc.LocationID);
+                          showToast(`Removed ${loc.Name}.`, 'neutral');
+                        }}
+                        aria-label={`Delete ${loc.Name}`}
+                        className="min-h-[36px] min-w-[36px] flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+                    </div>
                   </div>
                 </div>
-
-                <div className="px-5 py-3 border-t border-slate-100 flex items-center justify-end gap-2">
-                  <button
-                    type="button"
-                    onClick={() => openLocationModal(loc)}
-                    className="min-h-[38px] px-3 rounded-lg border border-slate-300 text-xs font-bold text-slate-800 hover:bg-slate-100"
-                  >
-                    Edit
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      deleteLocation(loc.LocationID);
-                      showToast(`Removed ${loc.Name}.`, 'neutral');
-                    }}
-                    aria-label={`Delete ${loc.Name}`}
-                    className="min-h-[38px] min-w-[38px] flex items-center justify-center rounded-lg border border-slate-200 text-slate-500 hover:text-red-600 hover:bg-red-50"
-                  >
-                    <Trash2 className="w-4 h-4" />
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         </section>
       )}
 
-      {/* WEEKLY AVAILABILITY MATRIX TAB */}
+      {/* ADVANCE WORKING HOURS MATRIX TAB (Week-by-Week Navigation + Bulk Range) */}
       {activeTab === 'availability' && (
         <section className="space-y-4">
-          <div className="flex items-center gap-2 text-sm text-slate-600">
-            <CalendarClock className="w-4 h-4 text-sky-700 shrink-0" />
-            <span>
-              Click any cell to open, split, or close an instructor&apos;s working hours. Bookings outside open windows are strictly blocked.
-            </span>
+          <div className="rounded-2xl border border-emerald-200 bg-emerald-50/70 p-4 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="flex items-start gap-2.5">
+              <CalendarClock className="w-5 h-5 text-emerald-800 shrink-0 mt-0.5" />
+              <div>
+                <h2 className="text-sm font-extrabold text-emerald-950">
+                  Advance Working Hours · Week of {formatReadableDate(rosterStartDate)}
+                </h2>
+                <p className="text-xs text-emerald-900/80">
+                  Step forward into future weeks or click <strong>Bulk Open Range</strong> to open an instructor for 7, 14, 30, or 60 days ahead.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="inline-flex items-center rounded-xl border border-slate-300 bg-white overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setRosterStartDate((d) => addDays(d, -7))}
+                  aria-label="Previous week"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-700 hover:bg-slate-100"
+                >
+                  <ChevronLeft className="w-4 h-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRosterStartDate(todayIso)}
+                  className="min-h-[40px] px-3 text-xs font-bold text-slate-800 hover:bg-slate-100 border-x border-slate-200"
+                >
+                  Today
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setRosterStartDate((d) => addDays(d, 7))}
+                  aria-label="Next week"
+                  className="min-h-[40px] min-w-[40px] flex items-center justify-center text-slate-700 hover:bg-slate-100"
+                >
+                  <ChevronRight className="w-4 h-4" />
+                </button>
+              </div>
+
+              <input
+                type="date"
+                value={rosterStartDate}
+                onChange={(e) => e.target.value && setRosterStartDate(e.target.value)}
+                aria-label="Jump roster start date"
+                className="min-h-[40px] rounded-xl border border-slate-300 bg-white px-3 text-xs font-mono tabular-nums font-bold text-slate-900"
+              />
+
+              <button
+                type="button"
+                onClick={() =>
+                  setAvailTarget({
+                    instructor: teachingInstructors[0] || null,
+                    date: rosterStartDate,
+                    bulk: true,
+                  })
+                }
+                className="min-h-[40px] px-3.5 rounded-xl bg-emerald-800 hover:bg-emerald-900 text-white text-xs font-bold inline-flex items-center gap-1.5 whitespace-nowrap"
+              >
+                <CalendarClock className="w-4 h-4" />
+                <span>Bulk Open Range</span>
+              </button>
+            </div>
           </div>
 
           <div className="rounded-2xl border border-slate-200 bg-white overflow-x-auto">
-            <table className="w-full min-w-[760px] text-left border-collapse">
+            <table className="w-full min-w-[780px] text-left border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-600">
-                  <th className="py-3.5 px-4 w-48">Instructor</th>
+                  <th className="py-3.5 px-4 w-56">Instructor</th>
                   {weekDays.map((d) => (
                     <th key={d.iso} className="py-3.5 px-3 text-center font-mono tabular-nums">
                       <div>{d.isToday ? 'Today' : d.dayShort}</div>
@@ -506,14 +781,28 @@ export const DirectoryCrudView: React.FC = () => {
               <tbody className="divide-y divide-slate-200">
                 {teachingInstructors.map((inst) => (
                   <tr key={inst.InstructorID}>
-                    <td className="py-3.5 px-4 font-bold text-sm text-slate-950">
-                      <div className="flex items-center gap-2">
+                    <td className="py-3.5 px-4">
+                      <button
+                        type="button"
+                        onClick={() => setDrillTarget({ type: 'instructor', id: inst.InstructorID })}
+                        className="flex items-center gap-2 font-bold text-sm text-slate-950 hover:text-sky-700 hover:underline text-left"
+                      >
                         <span
                           className="w-2.5 h-2.5 rounded-xs shrink-0"
                           style={{ backgroundColor: inst.ColorCode }}
                         />
                         <span>{inst.Name}</span>
-                      </div>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setAvailTarget({ instructor: inst, date: rosterStartDate, bulk: true })
+                        }
+                        className="mt-1.5 inline-flex items-center gap-1 text-[11px] font-bold text-emerald-700 hover:underline"
+                      >
+                        <CalendarClock className="w-3 h-3" />
+                        <span>Bulk Open Range →</span>
+                      </button>
                     </td>
                     {weekDays.map((d) => {
                       const windows = getMergedOpenWindows(
@@ -525,7 +814,9 @@ export const DirectoryCrudView: React.FC = () => {
                         <td key={d.iso} className="p-2 text-center">
                           <button
                             type="button"
-                            onClick={() => setAvailTarget({ instructor: inst, date: d.iso })}
+                            onClick={() =>
+                              setAvailTarget({ instructor: inst, date: d.iso, bulk: false })
+                            }
                             className={`w-full min-h-[54px] px-2 py-1.5 rounded-xl border text-[11px] font-mono tabular-nums font-semibold transition ${
                               windows.length === 0
                                 ? 'bg-unavailable-hatch border-slate-200 text-slate-500 hover:border-slate-400'
@@ -758,14 +1049,31 @@ export const DirectoryCrudView: React.FC = () => {
                   />
                 </div>
               </div>
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">Languages</label>
-                <input
-                  value={iForm.Languages}
-                  onChange={(e) => setIForm({ ...iForm, Languages: e.target.value })}
-                  placeholder="English, French, German"
-                  className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 text-sm"
-                />
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">Languages</label>
+                  <input
+                    value={iForm.Languages}
+                    onChange={(e) => setIForm({ ...iForm, Languages: e.target.value })}
+                    placeholder="English, Slovenian, German"
+                    className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 text-sm"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    Hourly Rate (€/h)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={1}
+                    value={iForm.HourlyRateEUR ?? 55}
+                    onChange={(e) =>
+                      setIForm({ ...iForm, HourlyRateEUR: Number(e.target.value) || 0 })
+                    }
+                    className="w-full min-h-[44px] rounded-xl border border-slate-300 px-3 text-sm font-mono tabular-nums"
+                  />
+                </div>
               </div>
               <div>
                 <label className="block text-xs font-bold text-slate-700 mb-1">Certifications &amp; Specialties</label>
@@ -798,6 +1106,19 @@ export const DirectoryCrudView: React.FC = () => {
                   />
                 </div>
               </div>
+              {!editingInstructor && iForm.Role !== 'Manager' && (
+                <label className="flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={autoOpen14Days}
+                    onChange={(e) => setAutoOpen14Days(e.target.checked)}
+                    className="w-4 h-4 rounded accent-emerald-700"
+                  />
+                  <span className="text-xs font-semibold text-emerald-950">
+                    Auto-open working hours (09:00–16:30) for the next 14 days so they are immediately bookable
+                  </span>
+                </label>
+              )}
             </div>
             <div className="px-6 py-4 border-t border-slate-200 bg-slate-50 flex justify-end gap-2">
               <button
@@ -940,14 +1261,52 @@ export const DirectoryCrudView: React.FC = () => {
         </div>
       )}
 
-      {/* Weekly Availability Modal */}
+      {/* Advance Working Hours Modal */}
       {availTarget && (
         <AvailabilityModal
           instructor={availTarget.instructor}
           date={availTarget.date}
+          initialBulkMode={availTarget.bulk}
           onClose={() => setAvailTarget(null)}
         />
       )}
+
+      {/* Universal Drill-Down Drawer */}
+      <ManagerDrillDownDrawer
+        target={drillTarget}
+        onNavigate={(next) => setDrillTarget(next)}
+        onClose={() => setDrillTarget(null)}
+        onBookNew={(prefill) => openQuickBooking(prefill)}
+        onOpenAvailability={(instructor, date, bulk) =>
+          setAvailTarget({ instructor, date, bulk })
+        }
+        onEditEntity={(t) => {
+          setDrillTarget(null);
+          if (t.type === 'client') {
+            const found = state.clients.find((c) => c.ClientID === t.id);
+            if (found) openClientModal(found);
+          } else if (t.type === 'instructor') {
+            const found = state.instructors.find((i) => i.InstructorID === t.id);
+            if (found) openInstructorModal(found);
+          } else {
+            const found = state.locations.find((l) => l.LocationID === t.id);
+            if (found) openLocationModal(found);
+          }
+        }}
+      />
+
+      {/* Quick Booking & Family Sale Modals */}
+      <BookingModal
+        isOpen={bookingModalOpen}
+        prefill={bookingPrefill}
+        onClose={() => setBookingModalOpen(false)}
+      />
+
+      <FamilySaleModal
+        isOpen={familyModalOpen}
+        defaultDate={todayIso}
+        onClose={() => setFamilyModalOpen(false)}
+      />
     </div>
   );
 };

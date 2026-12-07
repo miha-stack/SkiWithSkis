@@ -59,6 +59,8 @@ export interface Lesson {
   LessonType: LessonType;
   Notes: string;
   SeriesID?: string;
+  FamilyBookingID?: string; // Links multiple split ski groups belonging to one family booking
+  GroupSize?: number; // Number of skiers in this lesson group (e.g., 3 kids beginners)
   UpdatedAt: string; // ISO timestamp
   ModifiedByManagerAt?: string; // ISO timestamp for 12-hour handover alerts
   LastChangeSummary?: string; // Human-readable summary of recent manager change

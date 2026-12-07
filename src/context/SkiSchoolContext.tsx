@@ -59,6 +59,11 @@ interface SkiSchoolContextValue {
     date: string,
     windows: Array<{ StartTime: string; EndTime: string }>
   ) => void;
+  replaceInstructorRangeAvailability: (
+    instructorId: string,
+    dates: string[],
+    windows: Array<{ StartTime: string; EndTime: string }>
+  ) => void;
   sendNotice: (input: {
     targetInstructorId: string;
     title: string;
@@ -682,6 +687,59 @@ export const SkiSchoolProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     [enqueueMutations, state.availability]
   );
 
+  const replaceInstructorRangeAvailability = useCallback(
+    (
+      instructorId: string,
+      dates: string[],
+      windows: Array<{ StartTime: string; EndTime: string }>
+    ) => {
+      if (dates.length === 0) return;
+      const dateSet = new Set(dates);
+      const oldBlocks = state.availability.filter(
+        (a) => a.InstructorID === instructorId && dateSet.has(a.Date)
+      );
+      const newBlocks: AvailabilityBlock[] = [];
+      dates.forEach((d) => {
+        windows.forEach((w) => {
+          newBlocks.push({
+            AvailID: makeId('AVL'),
+            InstructorID: instructorId,
+            Date: d,
+            StartTime: w.StartTime,
+            EndTime: w.EndTime,
+            IsAvailable: true,
+          });
+        });
+      });
+
+      setState((prev) => ({
+        ...prev,
+        availability: [
+          ...prev.availability.filter(
+            (a) => !(a.InstructorID === instructorId && dateSet.has(a.Date))
+          ),
+          ...newBlocks,
+        ],
+      }));
+
+      enqueueMutations([
+        ...oldBlocks.map((b) => ({
+          table: 'Availability' as const,
+          action: 'delete' as const,
+          recordId: b.AvailID,
+          payload: { AvailID: b.AvailID },
+        })),
+        ...newBlocks.map((b) => ({
+          table: 'Availability' as const,
+          action: 'upsert' as const,
+          recordId: b.AvailID,
+          payload: b as unknown as Record<string, unknown>,
+        })),
+      ]);
+    },
+    [enqueueMutations, state.availability]
+  );
+
   const sendNotice = useCallback(
     (input: {
       targetInstructorId: string;
@@ -906,6 +964,7 @@ export const SkiSchoolProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       upsertAvailability,
       deleteAvailability,
       replaceInstructorDayAvailability,
+      replaceInstructorRangeAvailability,
       sendNotice,
       markNoticeSeen,
       deleteNotice,
@@ -946,6 +1005,7 @@ export const SkiSchoolProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       upsertAvailability,
       deleteAvailability,
       replaceInstructorDayAvailability,
+      replaceInstructorRangeAvailability,
       sendNotice,
       markNoticeSeen,
       deleteNotice,

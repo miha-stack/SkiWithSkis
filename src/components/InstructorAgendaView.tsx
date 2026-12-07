@@ -31,6 +31,7 @@ import {
 } from '../utils/scheduling';
 import { ClientLessonDrawer } from './ClientLessonDrawer';
 import { InstructorHourlyCalendar } from './InstructorHourlyCalendar';
+import { PWAInstallButton } from './PWAInstallButton';
 
 type InstructorViewMode = 'calendar' | 'cards' | 'week';
 
@@ -842,6 +843,10 @@ export const InstructorAgendaView: React.FC = () => {
                   );
                 })
               )}
+            </div>
+
+            <div className="pt-3 border-t border-slate-800">
+              <PWAInstallButton fullWidth />
             </div>
           </div>
         </div>
