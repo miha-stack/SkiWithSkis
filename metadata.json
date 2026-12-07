@@ -1,0 +1,6 @@
+{
+  "name": "Ski With Skis",
+  "description": "Offline-first Progressive Web App for alpine ski school scheduling, multi-location dispatch, and Google Sheets synchronization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
